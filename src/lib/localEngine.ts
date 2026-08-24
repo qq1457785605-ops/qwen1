@@ -1,10 +1,12 @@
-import { Wllama, WllamaAbortError, LoggerWithoutDebug } from "@wllama/wllama/esm/index.js";
-import wllamaWasmUrl from "@wllama/wllama/esm/wasm/wllama.wasm?url";
+import type { Wllama as WllamaType } from "@wllama/wllama/esm/index.js";
 import type { Settings, StreamChunk } from "./types";
 
 /**
  * 浏览器内直跑 GGUF —— 基于 wllama(llama.cpp 的 WASM/WebGPU 移植)
  * 不依赖 Ollama / LM Studio 等任何外部服务。
+ *
+ * 注意:wllama 本体与 wasm 均通过动态 import 惰性加载,
+ * 即使运行环境不支持,主界面也绝不会因此无法渲染。
  */
 
 export type LocalSource =
@@ -49,14 +51,33 @@ export const PRESETS = [
   },
 ];
 
-let wllama: Wllama | null = null;
+let wllama: WllamaType | null = null;
 let loaded = false;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let AbortErrCtor: any = null;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+let LibVersion: (() => string) | null = null;
 
-function ensure(): Wllama {
-  if (!wllama) {
-    wllama = new Wllama({ default: wllamaWasmUrl }, { suppressNativeLog: true, logger: LoggerWithoutDebug });
+/** 惰性初始化 wllama 实例(首次装载模型时才加载引擎与 wasm) */
+async function ensure(): Promise<WllamaType> {
+  if (wllama) return wllama;
+  try {
+    const [mod, wasmMod] = await Promise.all([
+      import("@wllama/wllama/esm/index.js"),
+      import("@wllama/wllama/esm/wasm/wllama.wasm?url"),
+    ]);
+    AbortErrCtor = mod.WllamaAbortError;
+    LibVersion = () => mod.Wllama.getLibllamaVersion();
+    wllama = new mod.Wllama(
+      { default: wasmMod.default },
+      { suppressNativeLog: true, logger: mod.LoggerWithoutDebug }
+    );
+    return wllama;
+  } catch (e) {
+    throw new Error(
+      `推理引擎初始化失败:${e instanceof Error ? e.message : String(e)}(请确认浏览器支持 WebAssembly)`
+    );
   }
-  return wllama;
 }
 
 export function gpuAvailable(): boolean {
@@ -65,14 +86,15 @@ export function gpuAvailable(): boolean {
 
 export function isAbortError(e: unknown): boolean {
   return (
-    e instanceof WllamaAbortError ||
+    (AbortErrCtor != null && e instanceof AbortErrCtor) ||
     (e instanceof DOMException && e.name === "AbortError") ||
-    (e instanceof Error && e.name === "AbortError")
+    (e instanceof Error && e.name === "AbortError") ||
+    (typeof e === "object" && e !== null && "name" in e && (e as { name?: string }).name === "AbortError")
   );
 }
 
 export function maxThreads(): number {
-  return Math.max(1, navigator.hardwareConcurrency || 4);
+  return Math.max(1, (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 4);
 }
 
 /**
@@ -83,7 +105,7 @@ export async function loadLocalModel(
   opts: { threads: number; useGpu: boolean; nCtx: number; seed: number; signal: AbortSignal },
   onPhase: (phase: string, progress: number) => void
 ): Promise<LoadResult> {
-  const w = ensure();
+  const w = await ensure();
   if (loaded) {
     await w.exit();
     loaded = false;
@@ -118,13 +140,13 @@ export async function loadLocalModel(
   const wantGpu = opts.useGpu && gpuAvailable();
   if (wantGpu) {
     try {
-      onPhase(wantGpu ? "gpu-offload" : "parsing", src.kind === "file" ? -1 : 0);
+      onPhase("gpu-offload", src.kind === "file" ? -1 : 0);
       await tryLoad(99);
       gpuActive = true;
     } catch (e) {
       if (isAbortError(e)) throw e;
       // WebGPU 卸载失败时自动回退 CPU
-      await w.exit();
+      await w.exit().catch(() => undefined);
       gpuActive = false;
       await tryLoad(0);
     }
@@ -139,7 +161,7 @@ export async function loadLocalModel(
     threads: w.getNumThreads(),
     gpuActive,
     nCtx: info.n_ctx,
-    libVersion: Wllama.getLibllamaVersion(),
+    libVersion: LibVersion ? LibVersion() : "",
   };
 }
 
@@ -156,12 +178,6 @@ export function isLocalLoaded(): boolean {
   return loaded && wllama !== null && wllama.isModelLoaded();
 }
 
-export interface ChatSummary {
-  tokens: number;
-  promptTokens: number;
-  perSecond: number;
-}
-
 /**
  * 流式对话(OAI 兼容协议 + jinja chat template,由模型 GGUF 自带)
  */
@@ -170,8 +186,8 @@ export async function* localChatStream(
   s: Settings,
   signal: AbortSignal
 ): AsyncGenerator<StreamChunk> {
-  const w = ensure();
-  if (!loaded) throw new Error("模型未加载 — 请先在「模型舱」载入 GGUF 文件");
+  if (!loaded || !wllama) throw new Error("模型未加载 — 请先在「模型舱」载入 GGUF 文件");
+  const w = wllama;
 
   const buf: StreamChunk[] = [];
   let resolve: (() => void) | null = null;
@@ -212,7 +228,10 @@ export async function* localChatStream(
         done: true,
         evalCount: usage.completion_tokens,
         promptEvalCount: usage.prompt_tokens,
-        evalDuration: perSecond > 0 && usage.completion_tokens ? Math.round((usage.completion_tokens / perSecond) * 1e9) : undefined,
+        evalDuration:
+          perSecond > 0 && usage.completion_tokens
+            ? Math.round((usage.completion_tokens / perSecond) * 1e9)
+            : undefined,
       });
     })
     .catch((e) => {
