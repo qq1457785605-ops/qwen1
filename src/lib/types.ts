@@ -6,6 +6,7 @@ export interface ChatMessage {
   content: string;
   ts: number;
   model?: string;
+  engine?: "local" | "api";
   sim?: boolean;
   streaming?: boolean;
   error?: string;
@@ -33,7 +34,9 @@ export interface ModelInfo {
   family?: string;
 }
 
-export type EngineMode = "auto" | "live" | "sim";
+export type EngineMode = "local" | "api" | "sim";
+
+export type EffMode = "local" | "api" | "sim";
 
 export interface Settings {
   host: string;
@@ -44,6 +47,26 @@ export interface Settings {
   numCtx: number;
   seed: number;
   system: string;
+  threads: number;
+  useGpu: boolean;
+}
+
+/** 浏览器内置推理引擎(wllama / WASM)状态 */
+export interface LocalEngineState {
+  status: "idle" | "loading" | "ready" | "error";
+  name: string;
+  size: number;
+  /** downloading(在线下载) / parsing(解析 GGUF) / warmup */
+  phase: string;
+  /** 0-100,本地文件解析阶段为 -1 */
+  progress: number;
+  backend: string;
+  gpuActive: boolean;
+  gpuAvailable: boolean;
+  threads: number;
+  nCtx: number;
+  libVersion: string;
+  error?: string;
 }
 
 export type ConnStatus = "checking" | "online" | "offline";

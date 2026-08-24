@@ -1,4 +1,4 @@
-import type { ConnState, EngineMode, Session } from "../lib/types";
+import type { ConnState, EffMode, EngineMode, LocalEngineState, Session } from "../lib/types";
 import { timeAgo } from "../lib/types";
 import { IcBook, IcLogo, IcPlus, IcTrash } from "./Icons";
 
@@ -11,23 +11,30 @@ interface Props {
   mode: EngineMode;
   onMode: (m: EngineMode) => void;
   conn: ConnState;
-  effMode: "live" | "sim";
+  effMode: EffMode;
+  engine: LocalEngineState;
   onOpenHelp: () => void;
 }
 
 const MODES: { v: EngineMode; label: string }[] = [
-  { v: "auto", label: "AUTO" },
-  { v: "live", label: "LIVE" },
+  { v: "local", label: "LOCAL" },
+  { v: "api", label: "API" },
   { v: "sim", label: "SIM" },
 ];
 
 export function Sidebar(p: Props) {
+  const localReady = p.engine.status === "ready";
+  const localLoading = p.engine.status === "loading";
   const linkColor =
-    p.effMode === "live"
-      ? p.conn.status === "online"
+    p.effMode === "local"
+      ? localReady
         ? "bg-acc"
         : "bg-amber"
-      : "bg-amber";
+      : p.effMode === "api"
+        ? p.conn.status === "online"
+          ? "bg-acc"
+          : "bg-amber"
+        : "bg-amber";
 
   return (
     <aside className="relative z-10 hidden w-[272px] shrink-0 flex-col border-r border-line bg-bg1/80 backdrop-blur-sm md:flex">
@@ -166,13 +173,33 @@ export function Sidebar(p: Props) {
           <span
             className={`h-1.5 w-1.5 ${linkColor}`}
             style={{
-              animation: `${p.effMode === "live" ? "pulseDot" : "pulseDotAmber"} 2s infinite`,
+              animation: `${
+                (p.effMode === "local" && localReady) || (p.effMode === "api" && p.conn.status === "online")
+                  ? "pulseDot"
+                  : "pulseDotAmber"
+              } 2s infinite`,
             }}
           />
-          <span className={p.effMode === "live" ? "text-acc" : "text-amber"}>
-            {p.effMode === "live" ? "LIVE 联机" : "SIM 模拟"}
+          <span className={(p.effMode === "local" && localReady) || (p.effMode === "api" && p.conn.status === "online") ? "text-acc" : "text-amber"}>
+            {p.effMode === "local"
+              ? localReady
+                ? "本地直跑"
+                : localLoading
+                  ? "装载中…"
+                  : "待装载"
+              : p.effMode === "api"
+                ? p.conn.status === "online"
+                  ? "API 联机"
+                  : "API 离线"
+                : "SIM 模拟"}
           </span>
-          <span className="ml-auto truncate tracking-tight">{p.conn.status === "online" ? `PING ${p.conn.ping}ms` : "127.0.0.1:11434"}</span>
+          <span className="ml-auto truncate tracking-tight">
+            {p.effMode === "api" && p.conn.status === "online"
+              ? `PING ${p.conn.ping}ms`
+              : p.effMode === "local" && p.engine.name
+                ? p.engine.name
+                : "wasm://wllama"}
+          </span>
         </div>
       </div>
     </aside>

@@ -63,11 +63,20 @@ export function MessageBubble({ msg }: { msg: ChatMessage }) {
       <div className="min-w-0 flex-1 pb-1">
         <div className="mb-1 flex flex-wrap items-center gap-2 font-mono text-[9.5px] tracking-[0.22em]">
           <span className={msg.error ? "text-red" : msg.sim ? "text-amber" : "text-acc"}>
-            {msg.error ? "ERR//RUNTIME" : msg.sim ? "SIM//CORE" : "ND//MODEL"}
+            {msg.error
+              ? "ERR//RUNTIME"
+              : msg.sim
+                ? "SIM//CORE"
+                : msg.engine === "local"
+                  ? "LOCAL//WASM"
+                  : "API//MODEL"}
           </span>
-          {msg.model && <span className="text-cyan">{msg.model}</span>}
+          {msg.model && <span className="max-w-[240px] truncate text-cyan" title={msg.model}>{msg.model}</span>}
           {msg.sim && !msg.error && (
             <span className="border border-amber/40 px-1 py-px text-[8.5px] text-amber">模拟输出</span>
+          )}
+          {msg.engine === "local" && !msg.error && (
+            <span className="border border-acc/40 px-1 py-px text-[8.5px] text-acc">本机推理·零上传</span>
           )}
           <span className="text-faint">{new Date(msg.ts).toLocaleTimeString("zh-CN", { hour12: false })}</span>
         </div>

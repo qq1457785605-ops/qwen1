@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChatMessage, ConnState, ModelInfo, Session, Settings, ToastMsg } from "./lib/types";
+import type { ChatMessage, ConnState, EffMode, LocalEngineState, ModelInfo, Session, Settings, ToastMsg } from "./lib/types";
 import { uid } from "./lib/types";
 import { chatStream, deleteModel, listModels, pullModel, testConnection } from "./lib/ollama";
 import { MOCK_MODELS, mockChatStream, mockPull } from "./lib/mock";
+import { gpuAvailable, isAbortError, loadLocalModel, localChatStream, maxThreads, unloadLocalModel } from "./lib/localEngine";
 import { Ambient } from "./components/Ambient";
 import { BootScreen } from "./components/BootScreen";
 import { Sidebar } from "./components/Sidebar";
@@ -12,17 +13,33 @@ import { Drawer, type DrawerTab, type PullState } from "./components/Drawer";
 import { HelpModal } from "./components/HelpModal";
 import { IcBook, IcChip, IcCube, IcLink, IcLogo, IcPlus, IcRefresh, IcSliders } from "./components/Icons";
 
-const LS_KEY = "neurodeck.v1";
+const LS_KEY = "neurodeck.v2";
 
 const DEFAULT_SETTINGS: Settings = {
   host: "http://127.0.0.1:11434",
-  mode: "auto",
+  mode: "local",
   model: "qwen2.5:3b",
   temperature: 0.7,
   topP: 0.9,
   numCtx: 4096,
   seed: 42,
   system: "",
+  threads: Math.min(4, maxThreads()),
+  useGpu: true,
+};
+
+const IDLE_ENGINE: LocalEngineState = {
+  status: "idle",
+  name: "",
+  size: 0,
+  phase: "",
+  progress: -1,
+  backend: "",
+  gpuActive: false,
+  gpuAvailable: gpuAvailable(),
+  threads: 0,
+  nCtx: 0,
+  libVersion: "",
 };
 
 interface Persisted {
@@ -36,10 +53,13 @@ function loadPersisted(): Persisted {
     const raw = localStorage.getItem(LS_KEY);
     if (raw) {
       const d = JSON.parse(raw);
+      const s = { ...DEFAULT_SETTINGS, ...(d.settings ?? {}) };
+      // 旧版本 mode 值迁移
+      if (s.mode !== "local" && s.mode !== "api" && s.mode !== "sim") s.mode = "local";
       return {
         sessions: Array.isArray(d.sessions) ? d.sessions : [],
         activeId: typeof d.activeId === "string" ? d.activeId : "",
-        settings: { ...DEFAULT_SETTINGS, ...(d.settings ?? {}) },
+        settings: s,
       };
     }
   } catch {
@@ -58,6 +78,7 @@ export default function App() {
   const [conn, setConn] = useState<ConnState>({ status: "checking" });
   const [liveModels, setLiveModels] = useState<ModelInfo[]>([]);
   const [simModels, setSimModels] = useState<ModelInfo[]>(MOCK_MODELS);
+  const [engine, setEngine] = useState<LocalEngineState>(IDLE_ENGINE);
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null);
   const [helpOpen, setHelpOpen] = useState(false);
   const [streaming, setStreaming] = useState(false);
@@ -66,8 +87,11 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMsg[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
+  const engineRef = useRef(engine);
+  engineRef.current = engine;
 
   /* ---------------- toast ---------------- */
   const toast = useCallback((text: string, kind: ToastMsg["kind"] = "ok") => {
@@ -76,7 +100,7 @@ export default function App() {
     window.setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4200);
   }, []);
 
-  /* ---------------- 连接探测 ---------------- */
+  /* ---------------- API 连接探测 ---------------- */
   const probe = useCallback(
     async (host: string, manual = false) => {
       setConn({ status: "checking" });
@@ -108,37 +132,36 @@ export default function App() {
   }, [booted, settings.host, probe]);
 
   /* ---------------- 派生状态 ---------------- */
-  const effMode: "live" | "sim" =
-    settings.mode === "sim" ? "sim" : conn.status === "online" ? "live" : "sim";
+  const effMode: EffMode =
+    settings.mode === "sim" ? "sim" : settings.mode === "api" ? (conn.status === "online" ? "api" : "sim") : "local";
 
   const models = useMemo(
-    () => (effMode === "live" ? liveModels : simModels),
+    () => (effMode === "api" ? liveModels : simModels),
     [effMode, liveModels, simModels]
   );
 
-  // 所选模型不在注册表时自动回落
   useEffect(() => {
     if (models.length > 0 && !models.some((m) => m.name === settings.model)) {
       setSettings((s) => ({ ...s, model: models[0].name }));
     }
   }, [models, settings.model]);
 
-  /* ---------------- 持久化(流式期间暂停写入) ---------------- */
+  /* ---------------- 持久化(流式/装载期间暂停写入) ---------------- */
   useEffect(() => {
-    if (streaming) return;
+    if (streaming || engine.status === "loading") return;
     try {
       localStorage.setItem(LS_KEY, JSON.stringify({ sessions, activeId, settings }));
     } catch {
       /* 配额满时静默 */
     }
-  }, [sessions, activeId, settings, streaming]);
+  }, [sessions, activeId, settings, streaming, engine.status]);
 
   /* ---------------- 全局快捷键 ---------------- */
   useEffect(() => {
     const fn = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setDrawerTab((t) => (t === "models" ? null : "models"));
+        setDrawerTab((t) => (t === "local" ? null : "local"));
       }
       if (e.key === "Escape") {
         setDrawerTab(null);
@@ -147,6 +170,94 @@ export default function App() {
     };
     window.addEventListener("keydown", fn);
     return () => window.removeEventListener("keydown", fn);
+  }, []);
+
+  /* ---------------- 本地引擎装载 ---------------- */
+  const loadLocal = useCallback(
+    async (src: { kind: "file"; blobs: Blob[]; name: string; size: number } | { kind: "url"; url: string; name: string; size: number }) => {
+      if (engineRef.current.status === "loading") {
+        toast("正在装载中,请先中止当前任务", "warn");
+        return;
+      }
+      setDrawerTab("local");
+      setEngine((s) => ({
+        ...s,
+        status: "loading",
+        name: src.name,
+        size: src.size,
+        phase: src.kind === "url" ? "downloading" : "parsing",
+        progress: src.kind === "url" ? 0 : -1,
+        error: undefined,
+      }));
+      loadAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      loadAbortRef.current = ctrl;
+      try {
+        const info = await loadLocalModel(
+          src,
+          { threads: settings.threads, useGpu: settings.useGpu, nCtx: settings.numCtx, seed: settings.seed, signal: ctrl.signal },
+          (phase, progress) => setEngine((s) => (s.status === "loading" ? { ...s, phase, progress } : s))
+        );
+        setEngine((s) => ({ ...s, status: "ready", phase: "ready", progress: 100, error: undefined, ...info }));
+        toast(`模型已装载:${src.name}${info.gpuActive ? "(WebGPU)" : ""}`, "ok");
+      } catch (e) {
+        if (isAbortError(e)) {
+          setEngine((s) => ({ ...IDLE_ENGINE, gpuAvailable: gpuAvailable() }));
+          toast("装载已取消", "warn");
+        } else {
+          const msg = e instanceof Error ? e.message : String(e);
+          setEngine((s) => ({ ...s, status: "error", error: msg, phase: "" }));
+          toast("模型装载失败", "err");
+        }
+      } finally {
+        loadAbortRef.current = null;
+      }
+    },
+    [settings.threads, settings.useGpu, settings.numCtx, settings.seed, toast]
+  );
+
+  const loadLocalFiles = useCallback(
+    (files: File[]) => {
+      const gguf = files.filter((f) => /\.gguf$/i.test(f.name));
+      if (gguf.length === 0) {
+        toast("未找到 .gguf 文件", "err");
+        return;
+      }
+      loadLocal({
+        kind: "file",
+        blobs: gguf,
+        name: gguf.length === 1 ? gguf[0].name : `${gguf[0].name} (+${gguf.length - 1} 分片)`,
+        size: gguf.reduce((a, f) => a + f.size, 0),
+      });
+    },
+    [loadLocal, toast]
+  );
+
+  const loadLocalUrl = useCallback(
+    (url: string) => {
+      const clean = url.trim();
+      if (!/^https?:\/\//i.test(clean)) {
+        toast("请输入合法的 http(s) 直链", "err");
+        return;
+      }
+      const name = decodeURIComponent(clean.split("?")[0].split("/").pop() || clean);
+      loadLocal({ kind: "url", url: clean, name, size: 0 });
+    },
+    [loadLocal, toast]
+  );
+
+  const unloadLocal = useCallback(async () => {
+    try {
+      await unloadLocalModel();
+      setEngine({ ...IDLE_ENGINE, gpuAvailable: gpuAvailable() });
+      toast("模型已卸载,内存已释放", "warn");
+    } catch {
+      toast("卸载失败", "err");
+    }
+  }, [toast]);
+
+  const cancelLoad = useCallback(() => {
+    loadAbortRef.current?.abort();
   }, []);
 
   /* ---------------- 会话操作 ---------------- */
@@ -176,6 +287,17 @@ export default function App() {
   /* ---------------- 发送与流式推理 ---------------- */
   const send = async (text: string) => {
     if (streaming) return;
+
+    // 本地模式未装载模型 → 引导装载
+    if (effMode === "local" && engine.status !== "ready") {
+      toast("请先装载 GGUF 模型文件", "warn");
+      setDrawerTab("local");
+      return;
+    }
+    if (settings.mode === "api" && effMode === "sim") {
+      toast("API 服务离线,本次由 SIM 引擎应答", "warn");
+    }
+
     const now = Date.now();
     const targetId = activeId || uid();
     const userMsg: ChatMessage = { id: uid(), role: "user", content: text, ts: now };
@@ -185,7 +307,8 @@ export default function App() {
       role: "assistant",
       content: "",
       ts: now + 1,
-      model: settings.model,
+      model: effMode === "local" ? engine.name : settings.model,
+      engine: effMode === "local" ? "local" : "api",
       sim: effMode === "sim",
       streaming: true,
     };
@@ -214,10 +337,6 @@ export default function App() {
       ];
     });
 
-    if (settings.mode === "live" && effMode === "sim") {
-      toast("本地服务离线,已降级为 SIM 引擎", "warn");
-    }
-
     setStreaming(true);
     setRate(0);
     const ctrl = new AbortController();
@@ -227,9 +346,18 @@ export default function App() {
 
     try {
       const gen =
-        effMode === "live"
-          ? chatStream({ host: settings.host, model: settings.model, history, settings, signal: ctrl.signal })
-          : mockChatStream(history, settings, settings.model, ctrl.signal);
+        effMode === "local"
+          ? localChatStream(
+              [
+                ...(settings.system.trim() ? [{ role: "system" as const, content: settings.system.trim() }] : []),
+                ...history.map((m) => ({ role: m.role, content: m.content })),
+              ],
+              settings,
+              ctrl.signal
+            )
+          : effMode === "api"
+            ? chatStream({ host: settings.host, model: settings.model, history, settings, signal: ctrl.signal })
+            : mockChatStream(history, settings, settings.model, ctrl.signal);
 
       let evalCount: number | undefined;
       let promptEval: number | undefined;
@@ -257,9 +385,7 @@ export default function App() {
         durationMs: evalDur ? evalDur / 1_000_000 : durMs,
       }));
     } catch (e) {
-      const aborted =
-        (e instanceof DOMException && e.name === "AbortError") ||
-        (e instanceof Error && e.message === "aborted");
+      const aborted = isAbortError(e) || (e instanceof Error && e.message === "aborted");
       if (aborted) {
         patchMsg(targetId, asstId, (m) => ({
           ...m,
@@ -282,16 +408,16 @@ export default function App() {
 
   const stop = () => abortRef.current?.abort();
 
-  /* ---------------- 模型拉取 / 删除 ---------------- */
+  /* ---------------- API 模型拉取 / 删除 ---------------- */
   const doPull = async (name: string) => {
     if (pull) return;
     setDrawerTab("models");
     setPull({ name, status: "resolving manifest…", pct: 0 });
     const ctrl = new AbortController();
     try {
-      const gen = effMode === "live" ? pullModel(settings.host, name, ctrl.signal) : mockPull(name, ctrl.signal);
+      const gen = effMode === "api" ? pullModel(settings.host, name, ctrl.signal) : mockPull(name, ctrl.signal);
       for await (const ev of gen) setPull({ name, status: ev.status, pct: ev.pct });
-      if (effMode === "live") {
+      if (effMode === "api") {
         try {
           setLiveModels(await listModels(settings.host));
         } catch {
@@ -324,7 +450,7 @@ export default function App() {
   };
 
   const doDeleteModel = async (name: string) => {
-    if (effMode === "live") {
+    if (effMode === "api") {
       try {
         await deleteModel(settings.host, name);
         setLiveModels((prev) => prev.filter((m) => m.name !== name));
@@ -349,6 +475,8 @@ export default function App() {
   const iconBtn =
     "cursor-pointer border border-line bg-panel p-2 text-dim transition-all duration-150 hover:border-acc/60 hover:text-acc hover:shadow-[0_0_14px_rgba(82,224,140,0.15)]";
 
+  const localOk = effMode === "local" && engine.status === "ready";
+
   return (
     <div className="relative flex h-full flex-col overflow-hidden">
       <Ambient />
@@ -366,6 +494,7 @@ export default function App() {
           onMode={(m) => setSettings((s) => ({ ...s, mode: m }))}
           conn={conn}
           effMode={effMode}
+          engine={engine}
           onOpenHelp={() => setHelpOpen(true)}
         />
 
@@ -384,7 +513,7 @@ export default function App() {
               <select
                 value={activeId}
                 onChange={(e) => setActiveId(e.target.value)}
-                className="max-w-[38vw] truncate border border-line bg-panel px-2 py-1 font-mono text-[11px] text-dim focus:outline-none"
+                className="max-w-[36vw] truncate border border-line bg-panel px-2 py-1 font-mono text-[11px] text-dim focus:outline-none"
               >
                 {sessions.length === 0 && <option value="">无会话</option>}
                 {sessions.map((s) => (
@@ -412,32 +541,51 @@ export default function App() {
 
             <div className="ml-auto flex items-center gap-1.5">
               <button
-                onClick={() => setDrawerTab("link")}
-                className={`flex cursor-pointer items-center gap-1.5 border px-2.5 py-1.5 font-mono text-[10px] tracking-[0.18em] transition-all ${
-                  effMode === "live"
+                onClick={() => setDrawerTab("local")}
+                className={`flex max-w-[34vw] cursor-pointer items-center gap-1.5 border px-2.5 py-1.5 font-mono text-[10px] tracking-[0.16em] transition-all ${
+                  localOk
                     ? "border-acc/40 bg-acc/6 text-acc"
-                    : "border-amber/40 bg-amber/6 text-amber"
+                    : engine.status === "loading"
+                      ? "border-amber/40 bg-amber/6 text-amber"
+                      : "border-line bg-panel text-dim hover:border-acc/40"
                 }`}
-                title="连接诊断"
+                title="模型舱 — 浏览器直跑 GGUF"
               >
-                <span className="h-1.5 w-1.5 bg-current" style={{ animation: "pulseDot 2s infinite" }} />
-                {effMode === "live" ? `LIVE${conn.ping ? ` ${conn.ping}ms` : ""}` : "SIM"}
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 ${localOk ? "bg-acc" : engine.status === "loading" ? "bg-amber" : "bg-faint"}`}
+                  style={localOk || engine.status === "loading" ? { animation: "pulseDot 2s infinite" } : undefined}
+                />
+                <span className="truncate">
+                  {localOk
+                    ? `WASM${engine.gpuActive ? "+GPU" : ""}`
+                    : engine.status === "loading"
+                      ? engine.progress >= 0
+                        ? `LOAD ${engine.progress}%`
+                        : "LOADING"
+                      : "装载 GGUF"}
+                </span>
               </button>
 
-              <button onClick={() => setDrawerTab("models")} className={iconBtn} title="模型库 (Ctrl+K)">
-                <IcCube className="h-4 w-4" />
+              <button
+                onClick={() => setDrawerTab("link")}
+                className={`hidden cursor-pointer items-center gap-1.5 border px-2.5 py-1.5 font-mono text-[10px] tracking-[0.18em] transition-all sm:flex ${
+                  effMode === "api" && conn.status === "online"
+                    ? "border-acc/40 bg-acc/6 text-acc"
+                    : "border-line bg-panel text-dim hover:border-acc/40"
+                }`}
+                title="API 连接诊断"
+              >
+                API{conn.status === "online" && conn.ping != null ? `·${conn.ping}ms` : ""}
               </button>
+
               <button onClick={() => setDrawerTab("params")} className={iconBtn} title="推理参数">
                 <IcSliders className="h-4 w-4" />
-              </button>
-              <button onClick={() => setDrawerTab("link")} className={`${iconBtn} hidden sm:block`} title="连接设置">
-                <IcLink className="h-4 w-4" />
               </button>
               <button
                 onClick={() => probe(settings.host, true)}
                 disabled={conn.status === "checking"}
                 className={`${iconBtn} hidden sm:block disabled:opacity-40`}
-                title="重新探测本地服务"
+                title="重新探测 API 服务"
               >
                 <IcRefresh className={`h-4 w-4 ${conn.status === "checking" ? "animate-spin" : ""}`} />
               </button>
@@ -452,10 +600,14 @@ export default function App() {
             model={settings.model || "—"}
             effMode={effMode}
             host={settings.host}
+            engine={engine}
             streaming={streaming}
             onSend={send}
             onStop={stop}
             onOpenModels={() => setDrawerTab("models")}
+            onOpenLocal={() => setDrawerTab("local")}
+            onLoadFiles={loadLocalFiles}
+            onLoadPreset={loadLocalUrl}
           />
         </div>
       </div>
@@ -463,6 +615,7 @@ export default function App() {
       <StatusBar
         conn={conn}
         effMode={effMode}
+        engine={engine}
         host={settings.host}
         model={settings.model || "—"}
         sessions={sessions.length}
@@ -476,6 +629,12 @@ export default function App() {
         onTab={setDrawerTab}
         onClose={() => setDrawerTab(null)}
         effMode={effMode}
+        engine={engine}
+        onPickFile={() => setDrawerTab("local")}
+        onLoadFiles={loadLocalFiles}
+        onLoadUrl={loadLocalUrl}
+        onUnload={unloadLocal}
+        onCancelLoad={cancelLoad}
         models={models}
         selected={settings.model}
         onSelect={(name) => {
@@ -484,7 +643,7 @@ export default function App() {
         }}
         onDeleteModel={doDeleteModel}
         onRefresh={() => {
-          if (effMode === "live") {
+          if (effMode === "api") {
             listModels(settings.host)
               .then((ms) => {
                 setLiveModels(ms);

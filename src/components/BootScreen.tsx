@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { IcLogo } from "./Icons";
 
 const LINES = [
-  "NEURODECK BIOS v2.4.1 — 本地智能终端",
+  "NEURODECK BIOS v3.0.0 — 本地智能终端",
   "MEM CHECK ............... 32768 MB  OK",
-  "GPU PROBE ............... CUDA:0 [READY]  OK",
-  "RUNTIME ................. OLLAMA://127.0.0.1:11434",
-  "MODEL REGISTRY .......... 4 个本地模型已挂载",
-  "KV CACHE ................ 已分配 4096 ctx",
+  "WEBGPU PROBE ............ navigator.gpu [DETECT]",
+  "RUNTIME ................. wllama//WASM 内置推理引擎",
+  "GGUF LOADER ............. 本地文件直读 · HF 在线拉载",
+  "MODEL REGISTRY .......... 模型舱待装载",
   "TELEMETRY ............... DISABLED (离线无上报)",
   "BOOT SEQUENCE COMPLETE — 正在进入终端 ▮",
 ];

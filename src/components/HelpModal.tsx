@@ -37,10 +37,10 @@ function CopyRow({ label, cmd }: { label: string; cmd: string }) {
 }
 
 const RUNTIMES = [
-  { name: "Ollama", port: "11434", proto: "NDJSON / OpenAI 兼容", note: "一条命令跑模型,本终端默认协议,生态最大" },
-  { name: "llama.cpp", port: "8080", proto: "OpenAI 兼容", note: "万物之源,性能调优空间最大,极客首选" },
+  { name: "wllama(内置)", port: "—", proto: "WASM / WebGPU", note: "本终端默认引擎,浏览器内直跑 GGUF,零服务依赖" },
+  { name: "llama.cpp", port: "8080", proto: "OpenAI 兼容", note: "GGUF 生态之源,wllama 即其 WASM 移植" },
+  { name: "Ollama", port: "11434", proto: "NDJSON / OpenAI 兼容", note: "一条命令跑模型,API 模式默认协议" },
   { name: "LM Studio", port: "1234", proto: "OpenAI 兼容 /v1", note: "图形化下载与管理,内置推理服务器" },
-  { name: "GPT4All", port: "4891", proto: "REST", note: "离线安装包,隐私优先,自带文档检索" },
   { name: "vLLM / SGLang", port: "8000", proto: "OpenAI 兼容", note: "PagedAttention 高吞吐,面向生产服务化" },
   { name: "Open WebUI", port: "3000", proto: "Web 前端", note: "最流行的开源对话前端,Docker 一键对接 Ollama" },
 ];
@@ -59,10 +59,10 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
         <div className="flex items-center justify-between border-b border-line px-5 py-3.5">
           <div>
             <div className="font-display text-[15px] font-bold tracking-[0.18em] text-txt">
-              部署指南<span className="text-acc">//DEPLOY</span>
+              使用指南<span className="text-acc">//MANUAL</span>
             </div>
             <div className="mt-0.5 font-mono text-[9.5px] tracking-[0.28em] text-faint">
-              开源本地 AI 运行时 · 三分钟接入
+              浏览器直跑 GGUF · 三分钟开始推理
             </div>
           </div>
           <button
@@ -75,31 +75,54 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
 
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
           <section>
-            <h3 className="mb-2 font-mono text-[10px] tracking-[0.3em] text-acc">STEP 01 // 安装 OLLAMA</h3>
-            <div className="space-y-1.5">
-              <CopyRow label="MACOS / LINUX" cmd="curl -fsSL https://ollama.com/install.sh | sh" />
-              <CopyRow label="WINDOWS (WINGET)" cmd="winget install Ollama.Ollama" />
-            </div>
+            <h3 className="mb-2 font-mono text-[10px] tracking-[0.3em] text-acc">
+              路线 A // 零依赖:浏览器直跑(默认)
+            </h3>
+            <ol className="list-decimal space-y-1.5 pl-5 text-[12px] leading-relaxed text-dim marker:font-mono marker:text-acc">
+              <li>
+                打开<span className="text-acc">「模型舱」</span>(顶栏 WASM 按钮或 Ctrl/⌘+K);
+              </li>
+              <li>
+                拖入任意 <span className="font-mono text-accb">.gguf</span> 文件,或点击预设从 HuggingFace
+                拉载(自动缓存,离线可复用);
+              </li>
+              <li>状态变为 ENGINE//READY 后即可对话,推理全部发生在本机。</li>
+            </ol>
           </section>
 
           <section>
-            <h3 className="mb-2 font-mono text-[10px] tracking-[0.3em] text-acc">STEP 02 // 拉取模型</h3>
+            <h3 className="mb-2 font-mono text-[10px] tracking-[0.3em] text-cyan">获取 GGUF 文件//SOURCES</h3>
             <div className="space-y-1.5">
-              <CopyRow label="中文友好 · 1.9GB" cmd="ollama pull qwen2.5:3b" />
-              <CopyRow label="推理增强 · 4.7GB" cmd="ollama pull deepseek-r1:7b" />
+              <CopyRow
+                label="HUGGINGFACE CLI(推荐)"
+                cmd="huggingface-cli download Qwen/Qwen2.5-1.5B-Instruct-GGUF qwen2.5-1.5b-instruct-q4_k_m.gguf --local-dir ./models"
+              />
+              <CopyRow
+                label="CURL 直链"
+                cmd='curl -L -o smollm2.gguf "https://huggingface.co/ggml-org/models/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf?download=true"'
+              />
+              <CopyRow
+                label="从已有 OLLAMA 模型导出"
+                cmd="ollama cp qwen2.5:3b tmp && ollama show --modelfile tmp"
+              />
             </div>
+            <p className="mt-2 text-[11.5px] leading-relaxed text-dim">
+              浏览器内存有限:建议 <span className="font-mono text-accb">≤3B</span> 参数、Q4/Q8
+              量化;支持 WebGPU 的浏览器(Chrome/Edge)开启 GPU 卸载可显著提速。
+            </p>
           </section>
 
           <section>
             <h3 className="mb-2 font-mono text-[10px] tracking-[0.3em] text-amber">
-              STEP 03 // 放行浏览器跨域(关键)
+              路线 B // 可选:对接 OLLAMA API
             </h3>
             <div className="space-y-1.5">
-              <CopyRow label="临时生效" cmd='OLLAMA_ORIGINS="*" ollama serve' />
-              <CopyRow label="WINDOWS 永久生效" cmd='[Environment]::SetEnvironmentVariable("OLLAMA_ORIGINS", "*", "User")' />
+              <CopyRow label="安装(MACOS / LINUX)" cmd="curl -fsSL https://ollama.com/install.sh | sh" />
+              <CopyRow label="拉模型 + 放行浏览器跨域" cmd='OLLAMA_ORIGINS="*" ollama run qwen2.5:3b' />
             </div>
             <p className="mt-2 text-[11.5px] leading-relaxed text-dim">
-              完成后点击本终端「连接」页的<span className="text-acc"> 重连 </span>,状态栏切换为 LIVE 即为成功。
+              随后在侧栏切到 <span className="font-mono text-accb">API</span> 模式,顶栏出现 LIVE·延迟读数即为成功。此模式可调用
+              7B 以上大模型,推理仍在你本机,只是经由本地端口。
             </p>
           </section>
 
@@ -131,8 +154,8 @@ export function HelpModal({ onClose }: { onClose: () => void }) {
 
           <section className="border border-line bg-panel/50 p-3.5 font-mono text-[10.5px] leading-relaxed text-faint">
             <span className="text-acc">TIPS//</span> 快捷键:<span className="text-dim">Enter</span> 发送 ·{" "}
-            <span className="text-dim">Shift+Enter</span> 换行 · <span className="text-dim">Ctrl/⌘+K</span> 打开模型库 ·{" "}
-            <span className="text-dim">Esc</span> 关闭面板。所有对话仅存于浏览器 localStorage,不经任何服务器。
+            <span className="text-dim">Shift+Enter</span> 换行 · <span className="text-dim">Ctrl/⌘+K</span> 打开模型舱 ·{" "}
+            <span className="text-dim">Esc</span> 关闭面板。会话存于浏览器 localStorage,模型文件与推理过程不经过任何服务器。
           </section>
         </div>
       </div>
